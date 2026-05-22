@@ -17,5 +17,5 @@ python3 -m venv "${VENV_DIR}"
 sudo cp "${APP_DIR}/${SERVICE_NAME}" "${SERVICE_PATH}"
 sudo systemctl daemon-reload
 sudo systemctl enable "${SERVICE_NAME}"
-sudo systemctl restart "${SERVICE_NAME}"
-sudo systemctl status "${SERVICE_NAME}" --no-pager
+# sudo systemctl restart "${SERVICE_NAME}"
+# sudo systemctl status "${SERVICE_NAME}" --no-pager
