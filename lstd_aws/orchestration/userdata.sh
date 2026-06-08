@@ -47,6 +47,13 @@ cat > "${RUN_DIR}/configs/btc_1m_1y_orchestration.json" <<'JSON'
     "request_limit": 1000,
     "sleep_seconds": 0.15
   },
+  "dataset_split": {
+    "train_ratio": 0.20,
+    "val_ratio": 0.05,
+    "test_ratio": 0.75,
+    "context_bars": 60,
+    "test_warmup_bars": null
+  },
   "train": {
     "root_path": "data",
     "data_path": "",
@@ -54,73 +61,49 @@ cat > "${RUN_DIR}/configs/btc_1m_1y_orchestration.json" <<'JSON'
       "seq_len": 60,
       "label_len": 0,
       "pred_len": 1,
-      "train_ratio": 0.45,
-      "val_ratio": 0.05,
-      "test_ratio": 0.5,
-      "features": "MS",
+      "features": "M",
       "target": "close",
       "scale": true,
-      "inverse": false,
-      "timeenc": 2,
-      "freq": "1min",
-      "delay_fb": false
+      "freq": "1min"
     },
     "model": {
-      "mode": "feature",
-      "long_conv_hidden": 640,
-      "short_mlp_hidden": 512,
-      "future_mlp_hidden": 512,
+      "seq_len": 60,
+      "pred_len": 1,
+      "enc_in": 9,
+      "mode": "time",
+      "hidden_dim": 448,
+      "hidden_layers": 1,
+      "dropout": 0.0,
+      "activation": "gelu",
+      "depth": 10,
       "lags": 1,
-      "prior_hidden_dim": 128,
-      "prior_num_hidden_layers": 3,
-      "zc_kl_weight": 1.0,
-      "zd_kl_weight": 1.0,
-      "L1_weight": 0.0,
-      "L2_weight": 0.01
-    },
-    "feature_pipeline": {
-      "add_basic_price_features": true,
-      "add_instance_norm_features": false,
-      "add_seasonal_trend_features": true,
-      "seasonal_trend_window": 96,
-      "add_frequency_features": true,
-      "frequency_window": 128,
-      "add_long_short_regime_features": true,
-      "short_window": 16,
-      "long_window": 96,
-      "add_explicit_targets": false,
-      "drop_na_rows": true
-    },
-    "export": {
-      "enabled": true,
-      "feature_mode": "MS",
-      "target_column": "close",
-      "drop_explicit_target_columns": true
+      "tau": 0.7,
+      "zc_kl_weight": 0.001,
+      "zd_kl_weight": 0.001,
+      "L1_weight": 0.001,
+      "L2_weight": 0.001
     },
     "optim": {
-      "train_epochs": 1,
-      "batch_size": 32,
-      "val_batch_size": 1,
-      "learning_rate": 0.001,
-      "weight_decay": 0.0,
-      "grad_clip_norm": 1.0,
+      "train_epochs": 6,
+      "batch_size": 4,
+      "learning_rate": 0.003,
+      "lradj": "type1",
       "num_workers": 0,
-      "pin_memory": false,
       "use_amp": false
     },
     "runtime": {
       "seed": 42,
       "device": "cuda",
+      "show_progress": true,
       "checkpoints_dir": "checkpoints",
       "outputs_dir": "outputs",
       "experiment_name": "btc_lstd_1y_single_ec2",
-      "export_split_csvs": true,
       "artifact_bundle_name": "artifact_bundle.pt"
     },
     "s3_artifacts": {
       "enabled": false
     },
-    "patience": 1
+    "patience": 3
   },
   "live": {
     "artifact_bundle_path": "",
@@ -133,11 +116,12 @@ cat > "${RUN_DIR}/configs/btc_1m_1y_orchestration.json" <<'JSON'
     "adapt": {
       "mode": "full",
       "n_inner": 1,
-      "learning_rate": 0.001,
-      "weight_decay": 0.0,
-      "grad_clip_norm": 1.0,
+      "learning_rate": 0.003,
+      "weight_decay": 0.01,
+      "grad_clip_norm": null,
       "use_amp": false,
       "require_batch_size_one": true,
+      "restore_optimizer_state": true,
       "save_adapted_checkpoint": true
     },
     "gap_fill": {
@@ -149,6 +133,7 @@ cat > "${RUN_DIR}/configs/btc_1m_1y_orchestration.json" <<'JSON'
       "device": "cuda",
       "outputs_dir": "live_outputs",
       "run_name": "btc_lstd_1y_single_ec2_live",
+      "show_progress": true,
       "save_arrays": false,
       "save_state_snapshot": true
     }

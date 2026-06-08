@@ -16,7 +16,8 @@ dependencies = [
   "pandas>=2.2,<3",
   "requests>=2.32,<3",
   "tqdm>=4.66,<5",
-  "torch>=2.2,<3"
+  "torch>=2.2,<3",
+  "einops>=0.8.2"
 ]
 
 [project.scripts]
@@ -28,3 +29,8 @@ include-package-data = true
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["lstd_aws*"]
+
+[tool.pytest.ini_options]
+markers = [
+  "integration: end-to-end smoke tests"
+]

@@ -8,11 +8,12 @@ from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
+from tqdm.auto import tqdm
 
 from binanace_history.client import BinanceHistoricalKlinesClient
 from live_inference.config import LiveInferenceConfig
 from live_inference.service import LSTDLiveInferenceService
-from training.metrics import regression_metrics
+from training.metrics import progress_postfix
 from training.utils import save_json
 
 
@@ -68,6 +69,8 @@ class LocalWorkerReplay:
         self.realized_windows = 0
         self.last_scaled_metrics: Optional[dict[str, Any]] = None
         self.last_unscaled_metrics: Optional[dict[str, Any]] = None
+        self.last_loss_metrics: Optional[dict[str, Any]] = None
+        self.last_prediction: Optional[dict[str, Any]] = None
 
     def run(self) -> dict[str, Any]:
         raw_df = pd.read_csv(self.raw_csv_path)
@@ -89,9 +92,47 @@ class LocalWorkerReplay:
 
         self._arm_prediction_if_possible()
 
-        for i in range(len(live_df)):
+        pbar = tqdm(
+            range(len(live_df)),
+            total=len(live_df),
+            desc=f"Live replay[{self.live_cfg.adapt.mode}]",
+            unit="candle",
+            dynamic_ncols=True,
+            disable=not self.live_cfg.runtime.show_progress,
+        )
+        for i in pbar:
             single_row_df = live_df.iloc[[i]].copy().reset_index(drop=True)
             self._process_live_row(single_row_df)
+            postfix = {
+                "realized": str(self.realized_windows),
+                "updates": str(self.service.live_state.online_updates),
+                "pending": str(len(self.service.live_state.pending_predictions)),
+            }
+            if self.last_loss_metrics is not None:
+                postfix.update(
+                    progress_postfix(
+                        self.last_loss_metrics,
+                        {
+                            "total_loss": "total",
+                            "scaled_pred_mse": "pred_mse",
+                            "scaled_rec_mse": "rec_mse",
+                            "scaled_rec_mae": "rec_mae",
+                            "other_loss": "other",
+                            "raw_pred_mae": "raw_mae",
+                            "raw_rec_mae": "raw_rec",
+                            "raw_close_mae": "close_mae",
+                        },
+                    )
+                )
+            if self.last_prediction is not None:
+                postfix.update(
+                    {
+                        "pred_close": f"{self.last_prediction['predicted_close']:.2f}",
+                        "actual": f"{self.last_prediction['actual_close']:.2f}",
+                        "err": f"{self.last_prediction['close_error']:+.2f}",
+                    }
+                )
+            pbar.set_postfix(postfix, refresh=False)
 
         summary = {
             "run_id": self.service.run_id,
@@ -110,6 +151,8 @@ class LocalWorkerReplay:
             "last_completed_open_time": self.service.live_state.last_completed_open_time,
             "last_scaled_metrics": self.last_scaled_metrics,
             "last_unscaled_metrics": self.last_unscaled_metrics,
+            "last_loss_metrics": self.last_loss_metrics,
+            "last_prediction": self.last_prediction,
             "out_dir": self.service.out_dir,
         }
 
@@ -180,34 +223,22 @@ class LocalWorkerReplay:
 
             while self.service.live_state.pending_predictions and self.service._pending_ready(self.service.live_state.pending_predictions[0]):
                 pending = self.service.live_state.pending_predictions.pop(0)
-
-                batch_x_np = np.asarray(pending.batch_x, dtype=np.float32)
-                label_context_np = np.asarray(pending.label_context, dtype=np.float32)
-                future_rows_np = np.asarray(pending.future_rows[: self.service.pred_len], dtype=np.float32)
-                predicted_full = np.asarray(pending.predicted_seq, dtype=np.float32)
-
-                pred_eval = self.service._slice_eval_channels(predicted_full)
-                true_eval = self.service._slice_eval_channels(future_rows_np)
-
-                scaled_metrics = regression_metrics(pred_eval, true_eval)
-                self.last_scaled_metrics = scaled_metrics
-
-                inv = self.service._inverse_scale_for_eval(pred_eval, true_eval)
-                if inv is not None:
-                    preds_u, trues_u = inv
-                    self.last_unscaled_metrics = regression_metrics(preds_u, trues_u)
-                else:
-                    self.last_unscaled_metrics = None
-
-                if self.live_cfg.adapt.mode != "none":
-                    self.service._update_model_from_realized_target(
-                        batch_x_np=batch_x_np,
-                        label_context_np=label_context_np,
-                        future_rows_np=future_rows_np,
-                        mode=self.live_cfg.adapt.mode,
-                        n_inner=self.live_cfg.adapt.n_inner,
-                    )
-
+                result = self.service._realize_pending_prediction(
+                    pending,
+                    mode=self.live_cfg.adapt.mode,
+                    n_inner=self.live_cfg.adapt.n_inner,
+                )
+                self.last_scaled_metrics = result["scaled_metrics"]
+                self.last_unscaled_metrics = (
+                    result["unscaled_metrics"] if self.live_cfg.eval.compute_unscaled_metrics else None
+                )
+                self.last_loss_metrics = result["loss_metrics"]
+                self.last_prediction = {
+                    "target_open_time": result["target_open_time"],
+                    "predicted_close": result["predicted_close"],
+                    "actual_close": result["actual_close"],
+                    "close_error": result["close_error"],
+                }
                 self.realized_windows += 1
 
             self.service._enqueue_prediction()

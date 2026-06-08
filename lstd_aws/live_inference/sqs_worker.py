@@ -13,9 +13,10 @@ from typing import Any, Optional, cast
 import boto3
 import numpy as np
 import pandas as pd
+from tqdm.auto import tqdm
 
 from lstd_aws.binanace_history.client import BinanceHistoricalKlinesClient
-from lstd_aws.training.metrics import regression_metrics
+from lstd_aws.training.metrics import progress_postfix
 
 from .config import LiveInferenceConfig
 from .service import LSTDLiveInferenceService
@@ -44,6 +45,7 @@ class WorkerConfig:
     adapt_weight_decay: float
     adapt_grad_clip_norm: Optional[float]
     compute_unscaled_metrics: bool
+    show_progress: bool
     save_arrays: bool
     save_state_snapshot: bool
     state_snapshot_name: str
@@ -71,7 +73,7 @@ class WorkerConfig:
         if live_interval != "1m":
             raise ValueError("This worker currently supports LIVE_INTERVAL=1m only")
 
-        grad_clip_raw = os.environ.get("ADAPT_GRAD_CLIP_NORM", "1.0").strip()
+        grad_clip_raw = os.environ.get("ADAPT_GRAD_CLIP_NORM", "none").strip()
         grad_clip_norm: Optional[float]
         if grad_clip_raw == "" or grad_clip_raw.lower() == "none":
             grad_clip_norm = None
@@ -90,10 +92,11 @@ class WorkerConfig:
             run_name=os.environ.get("RUN_NAME", "lstd_live_worker").strip(),
             live_mode=os.environ.get("LIVE_MODE", "full").strip().lower(),
             n_inner=int(os.environ.get("N_INNER", "1")),
-            adapt_learning_rate=float(os.environ.get("ADAPT_LEARNING_RATE", "1e-3")),
-            adapt_weight_decay=float(os.environ.get("ADAPT_WEIGHT_DECAY", "0.0")),
+            adapt_learning_rate=float(os.environ.get("ADAPT_LEARNING_RATE", "0.003")),
+            adapt_weight_decay=float(os.environ.get("ADAPT_WEIGHT_DECAY", "0.01")),
             adapt_grad_clip_norm=grad_clip_norm,
             compute_unscaled_metrics=_env_bool("COMPUTE_UNSCALED_METRICS", True),
+            show_progress=_env_bool("SHOW_PROGRESS", True),
             save_arrays=_env_bool("SAVE_ARRAYS", False),
             save_state_snapshot=_env_bool("SAVE_STATE_SNAPSHOT", True),
             state_snapshot_name=os.environ.get("STATE_SNAPSHOT_NAME", "worker_latest_state.pt").strip(),
@@ -146,6 +149,7 @@ class LSTDSQSWorker:
         live_cfg.runtime.device = self.cfg.device
         live_cfg.runtime.outputs_dir = self.cfg.outputs_dir
         live_cfg.runtime.run_name = self.cfg.run_name
+        live_cfg.runtime.show_progress = self.cfg.show_progress
         live_cfg.runtime.save_arrays = self.cfg.save_arrays
         live_cfg.runtime.save_state_snapshot = self.cfg.save_state_snapshot
 
@@ -189,6 +193,15 @@ class LSTDSQSWorker:
         self.realized_windows = 0
         self.last_scaled_metrics: Optional[dict[str, Any]] = None
         self.last_unscaled_metrics: Optional[dict[str, Any]] = None
+        self.last_loss_metrics: Optional[dict[str, Any]] = None
+        self.last_prediction: Optional[dict[str, Any]] = None
+        self.progress = tqdm(
+            total=None,
+            desc=f"Live worker[{self.cfg.live_mode}]",
+            unit="candle",
+            dynamic_ncols=True,
+            disable=not self.cfg.show_progress,
+        )
 
         self._write_status("starting")
         self._save_snapshot()
@@ -273,6 +286,7 @@ class LSTDSQSWorker:
 
         self._write_status("stopped")
         self._write_summary()
+        self.progress.close()
         LOGGER.info("worker stopped")
 
     def _warm_until_caught_up(self, first_message: dict[str, Any]) -> None:
@@ -426,34 +440,24 @@ class LSTDSQSWorker:
 
             while self.service.live_state.pending_predictions and self.service._pending_ready(self.service.live_state.pending_predictions[0]):
                 pending = self.service.live_state.pending_predictions.pop(0)
-
-                batch_x_np = np.asarray(pending.batch_x, dtype=np.float32)
-                label_context_np = np.asarray(pending.label_context, dtype=np.float32)
-                future_rows_np = np.asarray(pending.future_rows[: self.service.pred_len], dtype=np.float32)
-                predicted_full = np.asarray(pending.predicted_seq, dtype=np.float32)
-
-                pred_eval = self.service._slice_eval_channels(predicted_full)
-                true_eval = self.service._slice_eval_channels(future_rows_np)
-
-                scaled_metrics = regression_metrics(pred_eval, true_eval)
-                unscaled_metrics = None
-                inv = self.service._inverse_scale_for_eval(pred_eval, true_eval)
-                if inv is not None:
-                    preds_u, trues_u = inv
-                    unscaled_metrics = regression_metrics(preds_u, trues_u)
-
-                if self.cfg.live_mode != "none":
-                    self.service._update_model_from_realized_target(
-                        batch_x_np=batch_x_np,
-                        label_context_np=label_context_np,
-                        future_rows_np=future_rows_np,
-                        mode=self.cfg.live_mode,
-                        n_inner=self.cfg.n_inner,
-                    )
+                result = self.service._realize_pending_prediction(
+                    pending,
+                    mode=self.cfg.live_mode,
+                    n_inner=self.cfg.n_inner,
+                )
+                scaled_metrics = result["scaled_metrics"]
+                unscaled_metrics = result["unscaled_metrics"] if self.cfg.compute_unscaled_metrics else None
 
                 self.realized_windows += 1
                 self.last_scaled_metrics = scaled_metrics
                 self.last_unscaled_metrics = unscaled_metrics
+                self.last_loss_metrics = result["loss_metrics"]
+                self.last_prediction = {
+                    "target_open_time": result["target_open_time"],
+                    "predicted_close": result["predicted_close"],
+                    "actual_close": result["actual_close"],
+                    "close_error": result["close_error"],
+                }
 
                 start_open_time = pending.issued_after_open_time
                 first_target_open_time = None
@@ -467,14 +471,17 @@ class LSTDSQSWorker:
                         "first_target_open_time": first_target_open_time,
                         "scaled_metrics": scaled_metrics,
                         "unscaled_metrics": unscaled_metrics,
-                        "pred_shape": list(pred_eval.shape),
-                        "true_shape": list(true_eval.shape),
+                        "loss_metrics": result["loss_metrics"],
+                        "prediction": self.last_prediction,
+                        "pred_shape": list(result["predicted_scaled"].shape),
+                        "true_shape": list(result["true_scaled"].shape),
                         "mode": self.cfg.live_mode,
                     },
                     open_time=first_target_open_time,
                 )
 
             self.service._enqueue_prediction()
+            self._update_progress()
 
         self._save_snapshot()
         self._update_stream_state(reason="live_processed")
@@ -601,9 +608,45 @@ class LSTDSQSWorker:
             "last_completed_open_time": self.service.live_state.last_completed_open_time,
             "last_scaled_metrics": self.last_scaled_metrics,
             "last_unscaled_metrics": self.last_unscaled_metrics,
+            "last_loss_metrics": self.last_loss_metrics,
+            "last_prediction": self.last_prediction,
             "out_dir": self.service.out_dir,
         }
         self.telemetry.write_latest_summary(payload)
+
+    def _update_progress(self) -> None:
+        self.progress.update(1)
+        postfix: dict[str, str] = {
+            "state": "updated" if self.last_prediction is not None and self.cfg.live_mode != "none" else "no-update",
+            "realized": str(self.realized_windows),
+            "updates": str(self.service.live_state.online_updates),
+            "pending": str(len(self.service.live_state.pending_predictions)),
+        }
+        if self.last_loss_metrics is not None:
+            postfix.update(
+                progress_postfix(
+                    self.last_loss_metrics,
+                    {
+                        "total_loss": "total",
+                        "scaled_pred_mse": "pred_mse",
+                        "scaled_rec_mse": "rec_mse",
+                        "scaled_rec_mae": "rec_mae",
+                        "other_loss": "other",
+                        "raw_pred_mae": "raw_mae",
+                        "raw_rec_mae": "raw_rec",
+                        "raw_close_mae": "close_mae",
+                    },
+                )
+            )
+        if self.last_prediction is not None:
+            postfix.update(
+                {
+                    "pred_close": f"{self.last_prediction['predicted_close']:.2f}",
+                    "actual": f"{self.last_prediction['actual_close']:.2f}",
+                    "err": f"{self.last_prediction['close_error']:+.2f}",
+                }
+            )
+        self.progress.set_postfix(postfix, refresh=False)
 
     def _update_stream_state(self, *, reason: str) -> None:
         if self.ddb_table is None:

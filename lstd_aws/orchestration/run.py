@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from copy import deepcopy
+from dataclasses import asdict
 from typing import Any, Dict, Optional
 
 import pandas as pd
@@ -28,6 +29,13 @@ def write_default_config(path: str) -> str:
 
 def run_pipeline(cfg: PipelineConfig) -> Dict[str, Any]:
     cfg = deepcopy(cfg)
+    cfg.dataset_split.validate()
+    if (
+        cfg.execution.run_live
+        and cfg.execution.use_training_test_split_for_live
+        and cfg.dataset_split.test_ratio <= 0
+    ):
+        raise ValueError("dataset_split.test_ratio must be positive when running live inference on the test split.")
 
     download_result: Optional[Dict[str, Any]] = None
     fit_summary: Optional[Dict[str, Any]] = None
@@ -52,7 +60,7 @@ def run_pipeline(cfg: PipelineConfig) -> Dict[str, Any]:
     # Step 2: offline fit + artifact bundle publish
     # -------------------------------------------------
     if cfg.execution.run_train:
-        trainer = LSTDFitTrainer(cfg.train)
+        trainer = LSTDFitTrainer(cfg.train, split_config=cfg.dataset_split)
         fit_summary = trainer.fit()
     elif cfg.execution.run_live:
         if not cfg.live.artifact_bundle_path:
@@ -131,6 +139,7 @@ def run_pipeline(cfg: PipelineConfig) -> Dict[str, Any]:
     # Final summary
     # -------------------------------------------------
     summary: Dict[str, Any] = {
+        "dataset_split_config": asdict(cfg.dataset_split),
         "download_result": download_result,
         "fit_summary": fit_summary,
         "live_summary": live_summary,
@@ -155,15 +164,12 @@ def _resolve_base_live_csv(
             raise RuntimeError(
                 "use_training_test_split_for_live=True requires run_train=True in the same orchestration call."
             )
-
-        split_paths = fit_summary.get("split_paths", {})
-        test_raw_csv = split_paths.get("test_raw_csv")
-        if not isinstance(test_raw_csv, str) or not test_raw_csv:
-            raise RuntimeError(
-                "Training did not export split_paths['test_raw_csv']. "
-                "Set train.runtime.export_split_csvs=True."
-            )
-        return test_raw_csv
+        raw_csv_path = fit_summary.get("raw_csv_path")
+        if not isinstance(raw_csv_path, str) or not raw_csv_path:
+            raise RuntimeError("Training did not report a valid raw_csv_path.")
+        # The live service filters rows through the artifact's last completed
+        # timestamp, so training does not need to export or know about a test CSV.
+        return raw_csv_path
 
     if not live_cfg.live_root_path or not live_cfg.live_data_path:
         raise ValueError(
@@ -182,6 +188,16 @@ def _materialize_local_replay_csv(
     raw_df = pd.read_csv(base_live_csv)
     if raw_df.empty:
         raise RuntimeError("Base live CSV is empty")
+
+    if cfg.execution.use_training_test_split_for_live:
+        if fit_summary is None:
+            raise RuntimeError("A fit summary is required to resolve the test-split replay boundary.")
+        boundary = fit_summary.get("artifact_last_completed_open_time")
+        if boundary is None:
+            raise RuntimeError("Training did not report artifact_last_completed_open_time.")
+        raw_df = raw_df[raw_df["open_time"] > int(boundary)].copy().reset_index(drop=True)
+        if raw_df.empty:
+            raise RuntimeError("The configured test split contains no rows after the artifact boundary.")
 
     skip_bars = int(cfg.local_replay.skip_bars)
     if skip_bars < 0:
@@ -213,6 +229,7 @@ def _materialize_local_replay_csv(
     info = {
         "mode": cfg.local_replay.mode,
         "base_live_csv_path": base_live_csv,
+        "source": "test_split" if cfg.execution.use_training_test_split_for_live else "configured_live_csv",
         "derived_live_csv_path": derived_csv_path,
         "skip_bars": skip_bars,
         "initial_queue_backlog_bars": int(cfg.local_replay.initial_queue_backlog_bars),

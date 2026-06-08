@@ -1,12 +1,10 @@
-# training/trainer.py
-
 from __future__ import annotations
 
 import os
 import time
 from copy import deepcopy
 from dataclasses import asdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Optional
 
 import numpy as np
 import torch
@@ -15,32 +13,31 @@ from torch.optim import AdamW
 from tqdm.auto import tqdm
 
 from lstd_core.model import LSTDNet
+from datasets.split import ChronologicalSplitConfig
 
 from .config import FitTrainConfig
 from .data import TrainValLoaderBundle, build_train_val_loaders
+from .metrics import RunningAverages, lstd_batch_metrics, progress_postfix
 from .s3_artifacts import upload_training_outputs
-from .utils import ensure_dir, save_json, set_seed, choose_device, timestamp_tag
+from .utils import choose_device, ensure_dir, save_json, set_seed, timestamp_tag
 
 
 class LSTDFitTrainer:
-    """
-    Offline fitting only.
+    """Official exp_LSTD training/validation with deployment artifacts."""
 
-    Important differences versus your previous trainer:
-    - consumes RAW historical csv input
-    - splits raw data BEFORE feature engineering
-    - fits train-only scalers explicitly
-    - publishes a resumable artifact bundle for live inference
-    - can optionally upload the artifact bundle and summary files to S3
-    """
-
-    def __init__(self, cfg: FitTrainConfig):
+    def __init__(
+        self,
+        cfg: FitTrainConfig,
+        split_config: Optional[ChronologicalSplitConfig] = None,
+    ):
         self.cfg = deepcopy(cfg)
+        self.cfg.validate()
+        self.split_config = deepcopy(split_config or ChronologicalSplitConfig())
+        self.split_config.validate()
 
         set_seed(self.cfg.runtime.seed)
         self.device = choose_device(self.cfg.runtime.device)
-
-        self.bundle: TrainValLoaderBundle = build_train_val_loaders(self.cfg)
+        self.bundle: TrainValLoaderBundle = build_train_val_loaders(self.cfg, self.split_config)
 
         self.cfg.model.seq_len = self.cfg.windows.seq_len
         self.cfg.model.pred_len = self.cfg.windows.pred_len
@@ -48,14 +45,11 @@ class LSTDFitTrainer:
 
         self.model = LSTDNet(self.cfg.model, device=self.device)
         self.criterion = nn.MSELoss()
-        self.optimizer = AdamW(
-            self.model.parameters(),
-            lr=self.cfg.optim.learning_rate,
-            weight_decay=self.cfg.optim.weight_decay,
-        )
+        # The official experiment does not pass its parsed weight_decay argument.
+        self.optimizer = AdamW(self.model.parameters(), lr=self.cfg.optim.learning_rate)
 
-        self.use_amp = bool(self.cfg.optim.use_amp) and (self.device.type == "cuda")
-        self.scaler = torch.cuda.amp.GradScaler(enabled=self.use_amp)
+        self.use_amp = bool(self.cfg.optim.use_amp) and self.device.type == "cuda"
+        self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
 
         self.run_id = f"{self.cfg.runtime.experiment_name}_{timestamp_tag()}"
         self.ckpt_dir = os.path.join(self.cfg.runtime.checkpoints_dir, self.run_id)
@@ -67,163 +61,171 @@ class LSTDFitTrainer:
         self.artifact_bundle_path = os.path.join(self.out_dir, self.cfg.runtime.artifact_bundle_name)
         self.fit_summary_path = os.path.join(self.out_dir, "fit_summary.json")
 
-    def _extract_pred_true(
-        self,
-        outputs_flat: torch.Tensor,
-        batch_y: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        pred_len = self.cfg.windows.pred_len
-        enc_in = self.bundle.enc_in
-        batch_size = outputs_flat.shape[0]
-
-        pred_seq = outputs_flat.view(batch_size, pred_len, enc_in)
-        true_seq_all = batch_y[:, -pred_len:, :].to(self.device).float()
-
-        if self.cfg.windows.features.upper() == "MS":
-            pred_seq = pred_seq[:, :, -1:]
-            true_seq = true_seq_all[:, :, -1:]
-        else:
-            true_seq = true_seq_all
-
-        pred_flat = pred_seq.reshape(batch_size, -1)
-        true_flat = true_seq.reshape(batch_size, -1)
-        return pred_flat, true_flat
-
-    def _forward_losses(
+    def _process_one_batch(
         self,
         batch_x: torch.Tensor,
         batch_y: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = batch_x.to(self.device)
+        batch_y = batch_y.float()
+
+        if self.use_amp:
+            with torch.amp.autocast(device_type="cuda"):
+                x_rec, outputs, other_loss = self.model(x, True)
+        else:
+            x_rec, outputs, other_loss = self.model(x, True)
+
+        true = batch_y[:, -self.cfg.windows.pred_len:, :].to(self.device)
+        true_flat = true.reshape(true.shape[0], -1)
+        return x_rec.to(self.device).float(), outputs, true_flat, other_loss
+
+    def _batch_metrics(
+        self,
         *,
-        sample_latents: bool,
-        include_kl: bool,
-    ) -> Dict[str, torch.Tensor]:
-        x = batch_x.to(self.device).float()
-
-        x_rec, outputs_flat, other_loss = self.model(
-            x,
-            sample_latents=sample_latents,
-            include_kl=include_kl,
+        batch_x: torch.Tensor,
+        x_rec: torch.Tensor,
+        pred: torch.Tensor,
+        true: torch.Tensor,
+        other_loss: torch.Tensor,
+        total_loss: torch.Tensor,
+    ) -> dict[str, float]:
+        return lstd_batch_metrics(
+            pred_flat=pred,
+            true_flat=true,
+            x_rec=x_rec,
+            batch_x=batch_x,
+            other_loss=other_loss,
+            total_loss=total_loss,
+            scaler=self.bundle.input_scaler,
+            pred_len=self.cfg.windows.pred_len,
+            enc_in=self.bundle.enc_in,
+            target_index=self.bundle.target_index,
         )
-        pred_flat, true_flat = self._extract_pred_true(outputs_flat, batch_y)
 
-        pred_loss = self.criterion(pred_flat, true_flat)
-        rec_loss = self.criterion(x_rec, x)
-        total_loss = pred_loss + rec_loss + other_loss
-
-        return {
-            "x": x,
-            "x_rec": x_rec,
-            "outputs_flat": outputs_flat,
-            "pred_flat": pred_flat,
-            "true_flat": true_flat,
-            "pred_loss": pred_loss,
-            "rec_loss": rec_loss,
-            "other_loss": other_loss,
-            "total_loss": total_loss,
-        }
-
-    def _train_one_epoch(self, epoch_idx: int) -> float:
+    def _train_one_epoch(self, epoch: int) -> dict[str, float]:
+        official_losses: list[float] = []
+        averages = RunningAverages()
         self.model.train()
-        losses: List[float] = []
-
         pbar = tqdm(
             self.bundle.train_loader,
             total=len(self.bundle.train_loader),
-            desc=f"Train {epoch_idx + 1}/{self.cfg.optim.train_epochs}",
-            leave=False,
+            desc=f"Epoch {epoch + 1}/{self.cfg.optim.train_epochs} train",
+            unit="batch",
             dynamic_ncols=True,
+            leave=False,
+            disable=not self.cfg.runtime.show_progress,
         )
 
-        for step_idx, batch in enumerate(pbar, start=1):
-            batch_x, batch_y, batch_x_mark, batch_y_mark = batch
+        for batch_x, batch_y, batch_x_mark, batch_y_mark in pbar:
             del batch_x_mark, batch_y_mark
-
             self.optimizer.zero_grad(set_to_none=True)
 
+            x_rec, pred, true, other_loss = self._process_one_batch(batch_x, batch_y)
+            pred_loss = self.criterion(pred, true)
+            rec_loss = self.criterion(x_rec, batch_x.to(self.device).float())
+            loss = pred_loss + rec_loss + other_loss
+            official_losses.append(float(loss.item()))
+
             if self.use_amp:
-                with torch.cuda.amp.autocast():
-                    out = self._forward_losses(
-                        batch_x,
-                        batch_y,
-                        sample_latents=True,
-                        include_kl=True,
-                    )
-
-                self.scaler.scale(out["total_loss"]).backward()
-
-                if self.cfg.optim.grad_clip_norm is not None:
-                    self.scaler.unscale_(self.optimizer)
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.optim.grad_clip_norm)
-
+                self.scaler.scale(loss).backward()
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
             else:
-                out = self._forward_losses(
-                    batch_x,
-                    batch_y,
-                    sample_latents=True,
-                    include_kl=True,
-                )
-                out["total_loss"].backward()
-
-                if self.cfg.optim.grad_clip_norm is not None:
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.optim.grad_clip_norm)
-
+                loss.backward()
                 self.optimizer.step()
-
             self.model.store_grad()
 
-            total_loss_val = float(out["total_loss"].detach().cpu().item())
-            pred_loss_val = float(out["pred_loss"].detach().cpu().item())
-            rec_loss_val = float(out["rec_loss"].detach().cpu().item())
-            other_loss_val = float(out["other_loss"].detach().cpu().item())
-            losses.append(total_loss_val)
-
-            pbar.set_postfix(
-                step=f"{step_idx}/{len(self.bundle.train_loader)}",
-                loss=f"{total_loss_val:.4f}",
-                pred=f"{pred_loss_val:.4f}",
-                rec=f"{rec_loss_val:.4f}",
-                oth=f"{other_loss_val:.4f}",
-                avg=f"{np.mean(losses):.4f}",
-                lr=f"{self.optimizer.param_groups[0]['lr']:.2e}",
+            metrics = self._batch_metrics(
+                batch_x=batch_x,
+                x_rec=x_rec,
+                pred=pred,
+                true=true,
+                other_loss=other_loss,
+                total_loss=loss,
             )
+            averages.update(metrics, weight=batch_x.shape[0])
+            postfix = progress_postfix(
+                averages.as_dict(),
+                {
+                    "total_loss": "total",
+                    "scaled_pred_mse": "pred_mse",
+                    "scaled_pred_mae": "pred_mae",
+                    "scaled_rec_mse": "rec_mse",
+                    "scaled_rec_mae": "rec_mae",
+                    "other_loss": "other",
+                    "raw_pred_mae": "raw_mae",
+                    "raw_rec_mae": "raw_rec",
+                    "raw_close_mae": "close_mae",
+                },
+            )
+            postfix["lr"] = f"{self.optimizer.param_groups[0]['lr']:.2e}"
+            pbar.set_postfix(postfix, refresh=False)
 
-        return float(np.mean(losses)) if losses else float("inf")
+        summary = averages.as_dict()
+        summary["official_train_loss"] = float(np.average(official_losses))
+        return summary
 
-    @torch.no_grad()
-    def _validate_static(self) -> Optional[float]:
-        if self.bundle.val_loader is None:
-            return None
-
+    def _validate(self, epoch: int) -> dict[str, float]:
+        # Matches exp_LSTD.vali: model.eval(), but still model(x, True), and only
+        # prediction MSE contributes to the validation score.
         self.model.eval()
-        losses: List[float] = []
-
+        official_losses: list[float] = []
+        averages = RunningAverages()
         pbar = tqdm(
             self.bundle.val_loader,
             total=len(self.bundle.val_loader),
-            desc="Validate",
-            leave=False,
+            desc=f"Epoch {epoch + 1}/{self.cfg.optim.train_epochs} val",
+            unit="batch",
             dynamic_ncols=True,
+            leave=False,
+            disable=not self.cfg.runtime.show_progress,
         )
+        with torch.no_grad():
+            for batch_x, batch_y, batch_x_mark, batch_y_mark in pbar:
+                del batch_x_mark, batch_y_mark
+                x_rec, pred, true, other_loss = self._process_one_batch(batch_x, batch_y)
+                pred_loss = self.criterion(pred, true)
+                rec_loss = self.criterion(x_rec, batch_x.to(self.device).float())
+                total_loss = pred_loss + rec_loss + other_loss
+                official_losses.append(float(pred_loss.item()))
 
-        for batch in pbar:
-            batch_x, batch_y, batch_x_mark, batch_y_mark = batch
-            del batch_x_mark, batch_y_mark
-
-            out = self._forward_losses(
-                batch_x,
-                batch_y,
-                sample_latents=False,
-                include_kl=False,
-            )
-
-            loss = float(out["pred_loss"].detach().cpu().item())
-            losses.append(loss)
-            pbar.set_postfix(avg_pred=f"{np.mean(losses):.4f}")
+                metrics = self._batch_metrics(
+                    batch_x=batch_x,
+                    x_rec=x_rec,
+                    pred=pred,
+                    true=true,
+                    other_loss=other_loss,
+                    total_loss=total_loss,
+                )
+                averages.update(metrics, weight=batch_x.shape[0])
+                pbar.set_postfix(
+                    progress_postfix(
+                        averages.as_dict(),
+                        {
+                            "scaled_pred_mse": "pred_mse",
+                            "scaled_pred_mae": "pred_mae",
+                            "scaled_rec_mse": "rec_mse",
+                            "scaled_rec_mae": "rec_mae",
+                            "other_loss": "other",
+                            "raw_pred_mae": "raw_mae",
+                            "raw_rec_mae": "raw_rec",
+                            "raw_close_mae": "close_mae",
+                        },
+                    ),
+                    refresh=False,
+                )
 
         self.model.train()
-        return float(np.mean(losses)) if losses else None
+        summary = averages.as_dict()
+        summary["monitor_loss"] = float(np.average(official_losses))
+        return summary
+
+    def _adjust_learning_rate(self, epoch: int) -> None:
+        if self.cfg.optim.lradj != "type1":
+            return
+        learning_rate = self.cfg.optim.learning_rate * (0.5 ** (epoch - 1))
+        for param_group in self.optimizer.param_groups:
+            param_group["lr"] = learning_rate
 
     def _capture_training_state(self) -> dict[str, Any]:
         amp_state = self.scaler.state_dict() if self.use_amp else None
@@ -242,37 +244,24 @@ class LSTDFitTrainer:
     def _build_artifact_bundle(
         self,
         best_state: dict[str, Any],
-        best_monitor: Optional[float],
-        history: dict[str, list[Optional[float]]],
+        best_monitor: float,
+        history: dict[str, Any],
     ) -> dict[str, Any]:
-        input_scaler_state = self.bundle.input_scaler.to_state().__dict__
-        date_scaler_state = None
-        if self.bundle.date_scaler is not None:
-            date_scaler_state = self.bundle.date_scaler.to_state().__dict__
-
-        export_cfg = deepcopy(self.cfg.export)
-        export_cfg.feature_mode = self.cfg.windows.features
-        export_cfg.target_column = self.cfg.windows.target
-
         return {
-            "bundle_version": 1,
+            "bundle_version": 2,
             "created_at": timestamp_tag(),
             "raw_csv_path": os.path.join(self.cfg.root_path, self.cfg.data_path),
             "window_config": asdict(self.cfg.windows),
             "model_config": asdict(self.cfg.model),
-            "feature_config": asdict(self.cfg.feature_pipeline),
-            "export_config": asdict(export_cfg),
             "optimizer_config": asdict(self.cfg.optim),
+            "dataset_split_config": asdict(self.bundle.split_config),
             "model_state_dict": best_state["model_state_dict"],
             "optimizer_state_dict": best_state["optimizer_state_dict"],
             "amp_scaler_state_dict": best_state.get("amp_scaler_state_dict"),
-            "input_scaler_state": input_scaler_state,
-            "date_scaler_state": date_scaler_state,
+            "input_scaler_state": self.bundle.input_scaler.to_state().__dict__,
             "model_columns": list(self.bundle.model_columns),
             "target_column": self.bundle.target_column,
             "initial_live_state": deepcopy(self.bundle.initial_live_state),
-            "split_paths": deepcopy(self.bundle.split_paths),
-            "split_meta": deepcopy(self.bundle.split_meta),
             "artifact_last_completed_open_time": self.bundle.artifact_last_completed_open_time,
             "artifact_last_completed_date": self.bundle.artifact_last_completed_date,
             "train_raw_last_open_time": self.bundle.train_raw_last_open_time,
@@ -280,84 +269,101 @@ class LSTDFitTrainer:
             "fit_history": history,
         }
 
-    def fit(self) -> Dict[str, Any]:
-        history: Dict[str, List[Optional[float]]] = {
+    def fit(self) -> dict[str, Any]:
+        history: dict[str, Any] = {
             "train_loss": [],
             "val_loss": [],
+            "learning_rate": [],
+            "train_metrics": [],
+            "val_metrics": [],
         }
 
-        print("\n=== LSTD Offline Fit ===")
-        print(f"Run ID        : {self.run_id}")
-        print(f"Device        : {self.device}")
-        print(f"RAW CSV       : {os.path.join(self.cfg.root_path, self.cfg.data_path)}")
-        print(f"Enc channels  : {self.bundle.enc_in}")
-        print(f"Train windows : {len(self.bundle.train_dataset)}")
-        print(f"Val windows   : {len(self.bundle.val_dataset) if self.bundle.val_dataset is not None else 0}")
-        print(f"Artifact path : {self.artifact_bundle_path}")
-        print()
+        tqdm.write("\n=== LSTD Official-Style Offline Fit ===")
+        tqdm.write(f"Run ID        : {self.run_id}")
+        tqdm.write(f"Device        : {self.device}")
+        tqdm.write(f"RAW CSV       : {os.path.join(self.cfg.root_path, self.cfg.data_path)}")
+        tqdm.write(f"Enc channels  : {self.bundle.enc_in}")
+        tqdm.write(f"Train windows : {len(self.bundle.train_dataset)}")
+        tqdm.write(f"Val windows   : {len(self.bundle.val_dataset)}")
+        tqdm.write(f"Artifact path : {self.artifact_bundle_path}\n")
 
         best_monitor: Optional[float] = None
         best_state: Optional[dict[str, Any]] = None
-        patience_counter = 0
+        early_stop_counter = 0
+        train_steps = len(self.bundle.train_loader)
 
         epoch_bar = tqdm(
             range(self.cfg.optim.train_epochs),
-            desc="Epochs",
             total=self.cfg.optim.train_epochs,
+            desc="LSTD fit",
+            unit="epoch",
             dynamic_ncols=True,
+            disable=not self.cfg.runtime.show_progress,
         )
-
         for epoch in epoch_bar:
-            t0 = time.time()
-            train_loss = self._train_one_epoch(epoch)
-            val_loss = self._validate_static()
-            dt = time.time() - t0
+            epoch_started = time.time()
+            epoch_lr = float(self.optimizer.param_groups[0]["lr"])
+            train_metrics = self._train_one_epoch(epoch)
+            val_metrics = self._validate(epoch)
+            train_loss = train_metrics["official_train_loss"]
+            val_loss = val_metrics["monitor_loss"]
 
             history["train_loss"].append(train_loss)
             history["val_loss"].append(val_loss)
+            history["learning_rate"].append(epoch_lr)
+            history["train_metrics"].append(train_metrics)
+            history["val_metrics"].append(val_metrics)
 
-            monitor = train_loss if val_loss is None else val_loss
-            improved = (best_monitor is None) or (monitor < best_monitor)
-
+            improved = best_monitor is None or val_loss < best_monitor
             if improved:
-                best_monitor = monitor
+                previous = float("inf") if best_monitor is None else best_monitor
+                best_monitor = val_loss
                 best_state = self._capture_training_state()
                 torch.save(best_state["model_state_dict"], self.best_ckpt_path)
-                patience_counter = 0
+                early_stop_counter = 0
+                checkpoint_status = f"saved {previous:.5g}->{val_loss:.5g}"
             else:
-                patience_counter += 1
+                early_stop_counter += 1
+                checkpoint_status = f"no improvement ({early_stop_counter}/{self.cfg.patience})"
 
-            if val_loss is None:
-                epoch_msg = f"train={train_loss:.6f} | val=SKIPPED | {dt:.1f}s"
-            else:
-                epoch_msg = f"train={train_loss:.6f} | val={val_loss:.6f} | {dt:.1f}s"
-
-            print(f"Epoch {epoch + 1}/{self.cfg.optim.train_epochs} | {epoch_msg}")
             epoch_bar.set_postfix(
-                train=f"{train_loss:.4f}",
-                val=("NA" if val_loss is None else f"{val_loss:.4f}"),
-                best=("NA" if best_monitor is None else f"{best_monitor:.4f}"),
-                es=f"{patience_counter}/{self.cfg.patience}",
+                {
+                    "train_total": f"{train_loss:.5g}",
+                    "val_pred": f"{val_loss:.5g}",
+                    "raw_close_mae": f"{val_metrics.get('raw_close_mae', float('nan')):.5g}",
+                    "best": f"{best_monitor:.5g}",
+                    "lr": f"{epoch_lr:.2e}",
+                },
+                refresh=True,
+            )
+            tqdm.write(
+                f"Epoch {epoch + 1}/{self.cfg.optim.train_epochs} | steps={train_steps} | "
+                f"train total={train_loss:.6g} pred={train_metrics['scaled_pred_mse']:.6g} "
+                f"rec={train_metrics['scaled_rec_mse']:.6g} other={train_metrics['other_loss']:.6g} | "
+                f"val pred={val_loss:.6g} raw_mae={val_metrics.get('raw_pred_mae', float('nan')):.6g} "
+                f"close_mae={val_metrics.get('raw_close_mae', float('nan')):.6g} | "
+                f"{checkpoint_status} | {time.time() - epoch_started:.1f}s"
             )
 
-            if patience_counter >= self.cfg.patience:
-                print("Early stopping triggered.")
-                break
+            if not improved:
+                if early_stop_counter >= self.cfg.patience:
+                    tqdm.write("Early stopping")
+                    break
 
-        if best_state is None:
-            best_state = self._capture_training_state()
-            best_monitor = history["train_loss"][-1] if history["train_loss"] else None
-            torch.save(best_state["model_state_dict"], self.best_ckpt_path)
+            self._adjust_learning_rate(epoch + 1)
+
+        if best_state is None or best_monitor is None:
+            raise RuntimeError("Training completed without producing a best checkpoint.")
 
         self._restore_training_state(best_state)
-
         artifact_bundle = self._build_artifact_bundle(best_state, best_monitor, history)
         torch.save(artifact_bundle, self.artifact_bundle_path)
 
-        summary: Dict[str, Any] = {
+        summary: dict[str, Any] = {
             "run_id": self.run_id,
             "best_checkpoint": self.best_ckpt_path,
             "artifact_bundle_path": self.artifact_bundle_path,
+            "bundle_version": artifact_bundle["bundle_version"],
             "best_monitor": best_monitor,
             "device": str(self.device),
             "raw_csv_path": os.path.join(self.cfg.root_path, self.cfg.data_path),
@@ -366,15 +372,13 @@ class LSTDFitTrainer:
             "history": history,
             "window_config": asdict(self.cfg.windows),
             "model_config": asdict(self.cfg.model),
-            "feature_config": asdict(self.cfg.feature_pipeline),
-            "split_paths": self.bundle.split_paths,
-            "split_meta": self.bundle.split_meta,
+            "optimizer_config": asdict(self.cfg.optim),
+            "dataset_split_config": asdict(self.bundle.split_config),
             "artifact_last_completed_open_time": self.bundle.artifact_last_completed_open_time,
             "artifact_last_completed_date": self.bundle.artifact_last_completed_date,
             "train_raw_last_open_time": self.bundle.train_raw_last_open_time,
             "s3_uploads": {},
         }
-
         save_json(self.fit_summary_path, summary)
 
         if self.cfg.s3_artifacts.enabled:
@@ -390,3 +394,5 @@ class LSTDFitTrainer:
 
         return summary
 
+
+__all__ = ["LSTDFitTrainer"]

@@ -11,13 +11,16 @@ class EvaluationConfig:
 
 @dataclass
 class AdaptationConfig:
+    """Official Exchange pred_len=1 online-learning profile."""
+
     mode: str = "full"  # none | full | regressor
     n_inner: int = 1
-    learning_rate: float = 1e-3
-    weight_decay: float = 0.0
+    learning_rate: float = 0.003
+    weight_decay: float = 0.01
     grad_clip_norm: Optional[float] = None
     use_amp: bool = False
     require_batch_size_one: bool = True
+    restore_optimizer_state: bool = True
     save_adapted_checkpoint: bool = True
 
 
@@ -38,6 +41,7 @@ class RuntimeConfig:
     device: str = "auto"
     outputs_dir: str = "live_outputs"
     run_name: str = "lstd_live_inference"
+    show_progress: bool = True
     save_arrays: bool = True
     save_state_snapshot: bool = True
 

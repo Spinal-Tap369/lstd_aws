@@ -1,54 +1,65 @@
-# training/config.py
+from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
 
 from datasets.lstd_dataset import FeatureMode
-from feature_engineering.config import FeatureConfig, LSTDExportConfig
 from lstd_core.config import LSTDModelConfig
 
 
 @dataclass
 class WindowConfig:
-    seq_len: int = 96
-    label_len: int = 48
-    pred_len: int = 16
+    """Locked official Exchange pred_len=1 data profile."""
 
-    train_ratio: float = 0.70
-    val_ratio: float = 0.15
-    test_ratio: float = 0.15
+    seq_len: int = 60
+    label_len: int = 0
+    pred_len: int = 1
 
     features: FeatureMode = "M"
     target: str = "close"
     scale: bool = True
-    inverse: bool = False
-    timeenc: int = 0
     freq: str = "1min"
-    delay_fb: bool = False
+
+    def validate(self) -> None:
+        if (self.seq_len, self.label_len, self.pred_len) != (60, 0, 1):
+            raise ValueError("Official LSTD training is locked to seq_len=60, label_len=0, pred_len=1.")
+        if self.features != "M":
+            raise ValueError("Official LSTD training is locked to features='M'.")
+        if self.target != "close":
+            raise ValueError("The Binance LSTD pipeline requires target='close'.")
+        if not self.scale:
+            raise ValueError("Official LSTD training requires scaled inputs.")
 
 
 @dataclass
 class OptimizerConfig:
-    train_epochs: int = 20
-    batch_size: int = 32
-    val_batch_size: int = 64
-    learning_rate: float = 1e-3
-    weight_decay: float = 1e-4
-    grad_clip_norm: Optional[float] = None
+    """Official Exchange pred_len=1 optimization profile."""
+
+    train_epochs: int = 6
+    batch_size: int = 4
+    learning_rate: float = 0.003
+    lradj: str = "type1"
     num_workers: int = 0
-    pin_memory: bool = False
     use_amp: bool = False
-    print_every: int = 50
+
+    def validate(self) -> None:
+        if self.train_epochs < 1:
+            raise ValueError("train_epochs must be positive.")
+        if self.batch_size < 1:
+            raise ValueError("batch_size must be positive.")
+        if self.learning_rate <= 0:
+            raise ValueError("learning_rate must be positive.")
+        if self.lradj != "type1":
+            raise ValueError("Official LSTD training is locked to lradj='type1'.")
 
 
 @dataclass
 class RuntimeConfig:
     seed: int = 42
     device: str = "auto"
+    show_progress: bool = True
     checkpoints_dir: str = "checkpoints"
     outputs_dir: str = "outputs"
     experiment_name: str = "lstd_btc_fit"
-    export_split_csvs: bool = True
     artifact_bundle_name: str = "artifact_bundle.pt"
 
 
@@ -64,16 +75,29 @@ class S3ArtifactConfig:
 
 @dataclass
 class FitTrainConfig:
-    # This is the RAW historical csv, not a pre-engineered lstd csv.
     root_path: str = "data"
     data_path: str = ""
 
     windows: WindowConfig = field(default_factory=WindowConfig)
     model: LSTDModelConfig = field(default_factory=LSTDModelConfig)
-    feature_pipeline: FeatureConfig = field(default_factory=FeatureConfig)
-    export: LSTDExportConfig = field(default_factory=LSTDExportConfig)
     optim: OptimizerConfig = field(default_factory=OptimizerConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     s3_artifacts: S3ArtifactConfig = field(default_factory=S3ArtifactConfig)
-    patience: int = 5
+    patience: int = 3
 
+    def validate(self) -> None:
+        if not self.data_path:
+            raise ValueError("data_path is required.")
+        if self.patience < 1:
+            raise ValueError("patience must be positive.")
+        self.windows.validate()
+        self.optim.validate()
+
+
+__all__ = [
+    "FitTrainConfig",
+    "OptimizerConfig",
+    "RuntimeConfig",
+    "S3ArtifactConfig",
+    "WindowConfig",
+]

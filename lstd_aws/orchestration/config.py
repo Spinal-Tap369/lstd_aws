@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from typing import Any
 
 from binanace_history.config import HistoricalDownloadConfig
+from datasets.split import ChronologicalSplitConfig
 from live_inference.config import LiveInferenceConfig
 from training.config import FitTrainConfig
 
@@ -51,6 +52,7 @@ class LocalReplayConfig:
 @dataclass
 class PipelineConfig:
     download: HistoricalDownloadConfig = field(default_factory=HistoricalDownloadConfig)
+    dataset_split: ChronologicalSplitConfig = field(default_factory=ChronologicalSplitConfig)
     train: FitTrainConfig = field(default_factory=FitTrainConfig)
     live: LiveInferenceConfig = field(default_factory=LiveInferenceConfig)
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
@@ -86,81 +88,64 @@ class PipelineConfig:
         cfg.download.allow_missing_candles = False
 
         # -------------------------------------------------
-        # Windows / split
+        # Chronological dataset split
         # -------------------------------------------------
-        cfg.train.windows.seq_len = 17
-        cfg.train.windows.label_len = 16
+        cfg.dataset_split.train_ratio = 0.20
+        cfg.dataset_split.val_ratio = 0.05
+        cfg.dataset_split.test_ratio = 0.75
+        cfg.dataset_split.context_bars = 60
+        cfg.dataset_split.test_warmup_bars = None
+
+        # -------------------------------------------------
+        # Official Exchange pred_len=1 windows
+        # -------------------------------------------------
+        cfg.train.windows.seq_len = 60
+        cfg.train.windows.label_len = 0
         cfg.train.windows.pred_len = 1
-        cfg.train.windows.train_ratio = 0.45
-        cfg.train.windows.val_ratio = 0.05
-        cfg.train.windows.test_ratio = 0.50
-        cfg.train.windows.features = "MS"
+        cfg.train.windows.features = "M"
         cfg.train.windows.target = "close"
         cfg.train.windows.scale = True
-        cfg.train.windows.inverse = False
-        cfg.train.windows.timeenc = 2
         cfg.train.windows.freq = "1min"
-        cfg.train.windows.delay_fb = False
 
         # -------------------------------------------------
-        # Model
+        # Official Exchange pred_len=1 model
         # -------------------------------------------------
-        cfg.train.model.mode = "feature"
-        cfg.train.model.long_conv_hidden = 640
-        cfg.train.model.short_mlp_hidden = 512
-        cfg.train.model.future_mlp_hidden = 512
+        cfg.train.model.seq_len = 60
+        cfg.train.model.pred_len = 1
+        cfg.train.model.enc_in = 9
+        cfg.train.model.mode = "time"
+        cfg.train.model.hidden_dim = 448
+        cfg.train.model.hidden_layers = 1
+        cfg.train.model.dropout = 0.0
+        cfg.train.model.activation = "gelu"
+        cfg.train.model.depth = 10
         cfg.train.model.lags = 1
-        cfg.train.model.prior_hidden_dim = 128
-        cfg.train.model.prior_num_hidden_layers = 3
-        cfg.train.model.zc_kl_weight = 1.0
-        cfg.train.model.zd_kl_weight = 1.0
-        cfg.train.model.L1_weight = 0.0
-        cfg.train.model.L2_weight = 1e-2
+        cfg.train.model.tau = 0.7
+        cfg.train.model.zc_kl_weight = 0.001
+        cfg.train.model.zd_kl_weight = 0.001
+        cfg.train.model.L1_weight = 0.001
+        cfg.train.model.L2_weight = 0.001
 
         # -------------------------------------------------
-        # Optimizer / training
+        # Official Exchange pred_len=1 optimizer / training
         # -------------------------------------------------
-        cfg.train.optim.train_epochs = 1
-        cfg.train.optim.batch_size = 32
-        cfg.train.optim.val_batch_size = 1
-        cfg.train.optim.learning_rate = 1e-3
-        cfg.train.optim.weight_decay = 0.0
-        cfg.train.optim.grad_clip_norm = 1.0
+        cfg.train.optim.train_epochs = 6
+        cfg.train.optim.batch_size = 4
+        cfg.train.optim.learning_rate = 0.003
+        cfg.train.optim.lradj = "type1"
         cfg.train.optim.use_amp = False
         cfg.train.optim.num_workers = 0
-        cfg.train.optim.pin_memory = False
 
         # -------------------------------------------------
         # Runtime
         # -------------------------------------------------
         cfg.train.runtime.device = "cuda"
         cfg.train.runtime.experiment_name = "btc_lstd"
-        cfg.train.runtime.export_split_csvs = True
         cfg.train.runtime.checkpoints_dir = "checkpoints"
         cfg.train.runtime.outputs_dir = "outputs"
         cfg.train.runtime.artifact_bundle_name = "artifact_bundle.pt"
 
-        cfg.train.patience = 1
-
-        # -------------------------------------------------
-        # Feature engineering defaults
-        # -------------------------------------------------
-        cfg.train.feature_pipeline.add_basic_price_features = True
-        cfg.train.feature_pipeline.add_instance_norm_features = False
-        cfg.train.feature_pipeline.add_seasonal_trend_features = True
-        cfg.train.feature_pipeline.seasonal_trend_window = 96
-        cfg.train.feature_pipeline.add_frequency_features = True
-        cfg.train.feature_pipeline.frequency_window = 128
-        cfg.train.feature_pipeline.add_long_short_regime_features = True
-        cfg.train.feature_pipeline.short_window = 16
-        cfg.train.feature_pipeline.long_window = 96
-        cfg.train.feature_pipeline.add_explicit_targets = False
-        cfg.train.feature_pipeline.drop_na_rows = True
-
-        cfg.train.export.enabled = True
-        cfg.train.export.feature_mode = "MS"
-        cfg.train.export.target_column = "close"
-        cfg.train.export.drop_explicit_target_columns = True
+        cfg.train.patience = 3
 
         # -------------------------------------------------
         # Live inference
@@ -174,11 +159,12 @@ class PipelineConfig:
 
         cfg.live.adapt.mode = "full"
         cfg.live.adapt.n_inner = 1
-        cfg.live.adapt.learning_rate = 1e-3
-        cfg.live.adapt.weight_decay = 0.0
-        cfg.live.adapt.grad_clip_norm = 1.0
+        cfg.live.adapt.learning_rate = 0.003
+        cfg.live.adapt.weight_decay = 0.01
+        cfg.live.adapt.grad_clip_norm = None
         cfg.live.adapt.use_amp = False
         cfg.live.adapt.require_batch_size_one = True
+        cfg.live.adapt.restore_optimizer_state = True
         cfg.live.adapt.save_adapted_checkpoint = True
 
         cfg.live.gap_fill.enabled = False
@@ -188,6 +174,7 @@ class PipelineConfig:
         cfg.live.runtime.device = "cuda"
         cfg.live.runtime.outputs_dir = "live_outputs"
         cfg.live.runtime.run_name = "btc_lstd_live"
+        cfg.live.runtime.show_progress = True
         cfg.live.runtime.save_arrays = True
         cfg.live.runtime.save_state_snapshot = True
 
